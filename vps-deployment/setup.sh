@@ -377,7 +377,7 @@ if [[ "${DB_ENGINE}" == "pgsql" ]] && ask_yn "Este projeto usa multitenancy com 
     BACKUP_MULTITENANT=true
     info "Os bancos são descobertos pelo dono (role), não listados — landlord + cada tenant entram sozinhos."
     ask BACKUP_DB_OWNERS "Donos (roles) dos bancos a incluir no backup, separados por vírgula" "${BACKUP_DB_OWNERS:-${DB_USER}}"
-    ask_optional BACKUP_HOT_TABLES "Tabelas 'quentes' do tier rápido a cada 30min (vazio = só o backup diário completo)" "${BACKUP_HOT_TABLES:-}"
+    ask_optional BACKUP_HOT_TABLES "Tabelas 'quentes' do tier rápido a cada 10 min (vazio = só o backup completo, de 6 em 6 h)" "${BACKUP_HOT_TABLES:-}"
     BACKUP_TABLES=""
 else
     ask_optional BACKUP_TABLES "Tabelas para backup seletivo no DO Spaces (vazio = banco inteiro, ex: users,orders)" "${BACKUP_TABLES:-}"
@@ -555,7 +555,7 @@ if ask_yn "Configurar backup automático no DO Spaces para ${DEPLOY_ENV}?"; then
         ${_BACKUP_SSH} "${_backup_target_user}@${_backup_target_host}" "mkdir -p ${REMOTE_BACKUP_TMP}"
 
         if [[ "${BACKUP_MULTITENANT}" == "true" ]]; then
-            # Fluxo banco-por-tenant: um .tar.gz por banco (landlord + cada tenant),
+            # Fluxo banco-por-tenant: um .dump por banco (landlord + cada tenant),
             # cron do usuário OS do Postgres, no host onde o banco roda.
             ${_BACKUP_SCP} -r \
                 "${SCRIPT_DIR}/db/." \

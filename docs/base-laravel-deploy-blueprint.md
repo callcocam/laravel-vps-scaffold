@@ -29,7 +29,7 @@ Entregar um repositório Laravel **pré-configurado para rodar** com:
    > cobrir apenas o landlord e os dados de cada cliente deixam de ser salvos **sem nenhum erro**
    > — foi o que aconteceu no `plannerate-v1`, descoberto meses depois com o bucket vazio. Para
    > esse caso existe o fluxo opt-in `vps-deployment/db/` (`BACKUP_MULTITENANT=true` no manifest,
-   > o wizard pergunta): descobre os bancos pelo dono e faz um `.tar.gz` por banco. Ver
+   > o wizard pergunta): descobre os bancos pelo dono e faz um `.dump` por banco (tier rápido 10 min, completo 6 h, foto antes de deploy). Ver
    > `vps-deployment/README.md` → "Backup por tenant". **Não é o default**: sem multitenancy, o
    > fluxo padrão (`automation/backup-db.sh`) continua correto.
 3. **Sem roteamento por subdomínio** (`HostRegexp`/`Route::domain`). Um domínio = uma app.

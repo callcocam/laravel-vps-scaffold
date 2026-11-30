@@ -7,7 +7,9 @@
 #
 # Roda como root NO HOST DO BANCO. Lê o manifest, materializa config + credenciais em
 # /etc/<PROJECT_NAME>/ (legíveis pelo usuário OS do Postgres), instala os scripts em
-# /usr/local/lib/postgres-backup/ e agenda o cron do usuário `postgres`.
+# /usr/local/lib/postgres-backup/, agenda o cron do usuário `postgres` e instala o
+# logrotate dos logs. Também instala postgres-snapshot.sh / postgres-restore-snapshot.sh
+# (foto completa antes de deploy arriscado e a volta dela) — esses não entram no cron.
 #
 # USO: ./install-tenant-backup-cron.sh /path/to/manifest.production.env
 
@@ -37,7 +39,7 @@ fi
 
 require_root
 load_manifest "${MANIFEST_PATH}"
-require_commands crontab install psql
+require_commands crontab install psql pg_dump pg_restore
 
 DB_ENGINE="${DB_ENGINE:-pgsql}"
 if [[ "${DB_ENGINE}" != "pgsql" ]]; then
@@ -49,15 +51,19 @@ PROJECT_NAME="${PROJECT_NAME:-myapp}"
 BACKUP_OS_USER="${BACKUP_OS_USER:-postgres}"
 BACKUP_DB_OWNERS="${BACKUP_DB_OWNERS:-${DB_USER:-}}"
 BACKUP_HOT_TABLES="${BACKUP_HOT_TABLES:-}"
-BACKUP_EXCLUDED_TABLES="${BACKUP_EXCLUDED_TABLES:-cache,cache_locks,sessions,jobs,job_batches,failed_jobs,migrations,password_reset_tokens}"
-BACKUP_HOT_RETENTION_COUNT="${BACKUP_HOT_RETENTION_COUNT:-48}"
-BACKUP_FULL_RETENTION_COUNT="${BACKUP_FULL_RETENTION_COUNT:-14}"
-BACKUP_HOT_CRON_SCHEDULE="${BACKUP_HOT_CRON_SCHEDULE:-*/30 * * * *}"
-BACKUP_FULL_CRON_SCHEDULE="${BACKUP_FULL_CRON_SCHEDULE:-20 3 * * *}"
+BACKUP_EXCLUDED_TABLES="${BACKUP_EXCLUDED_TABLES:-cache,cache_locks,sessions,jobs,job_batches,failed_jobs,password_reset_tokens}"
+BACKUP_HOT_RETENTION_HOURS="${BACKUP_HOT_RETENTION_HOURS:-12}"
+BACKUP_FULL_RETENTION_DAYS="${BACKUP_FULL_RETENTION_DAYS:-7}"
+BACKUP_HOT_CRON_SCHEDULE="${BACKUP_HOT_CRON_SCHEDULE:-*/10 * * * *}"
+BACKUP_FULL_CRON_SCHEDULE="${BACKUP_FULL_CRON_SCHEDULE:-5 */6 * * *}"
 BACKUP_ROOT_DIR="${BACKUP_ROOT_DIR:-/opt/backups}"
 BACKUP_LOG_DIR="${BACKUP_LOG_DIR:-/var/log/${PROJECT_NAME}}"
 BACKUP_S3_PREFIX="${BACKUP_S3_PREFIX:-db-backups}"
 BACKUP_S3_REGION="${BACKUP_S3_REGION:-us-east-1}"
+
+if [[ -n "${BACKUP_HOT_RETENTION_COUNT:-}${BACKUP_FULL_RETENTION_COUNT:-}" ]]; then
+    log_warn "BACKUP_*_RETENTION_COUNT não vale mais: a retenção agora é por idade (BACKUP_HOT_RETENTION_HOURS / BACKUP_FULL_RETENTION_DAYS)."
+fi
 
 if [[ -z "${BACKUP_DB_OWNERS}" ]]; then
     log_error "BACKUP_DB_OWNERS (ou DB_USER) ausente no manifest — sem dono não há como descobrir os bancos."
@@ -100,8 +106,8 @@ umask 077
     emit_var BACKUP_DB_OWNERS "${BACKUP_DB_OWNERS}"
     emit_var BACKUP_HOT_TABLES "${BACKUP_HOT_TABLES}"
     emit_var BACKUP_EXCLUDED_TABLES "${BACKUP_EXCLUDED_TABLES}"
-    emit_var BACKUP_HOT_RETENTION_COUNT "${BACKUP_HOT_RETENTION_COUNT}"
-    emit_var BACKUP_FULL_RETENTION_COUNT "${BACKUP_FULL_RETENTION_COUNT}"
+    emit_var BACKUP_HOT_RETENTION_HOURS "${BACKUP_HOT_RETENTION_HOURS}"
+    emit_var BACKUP_FULL_RETENTION_DAYS "${BACKUP_FULL_RETENTION_DAYS}"
     emit_var BACKUP_ROOT_DIR "${BACKUP_ROOT_DIR}"
     emit_var BACKUP_LOG_DIR "${BACKUP_LOG_DIR}"
     emit_var BACKUP_S3_PREFIX "${BACKUP_S3_PREFIX}"
@@ -127,10 +133,21 @@ install -d -m 755 "${LIB_DIR}"
 install -m 644 "${SCRIPT_DIR}/postgres-backup-lib.sh" "${LIB_DIR}/postgres-backup-lib.sh"
 install -m 755 "${SCRIPT_DIR}/postgres-backup-hot.sh" "${LIB_DIR}/postgres-backup-hot.sh"
 install -m 755 "${SCRIPT_DIR}/postgres-backup-full.sh" "${LIB_DIR}/postgres-backup-full.sh"
+install -m 755 "${SCRIPT_DIR}/postgres-snapshot.sh" "${LIB_DIR}/postgres-snapshot.sh"
+install -m 755 "${SCRIPT_DIR}/postgres-restore-snapshot.sh" "${LIB_DIR}/postgres-restore-snapshot.sh"
+
+# Os logs crescem para sempre sem isto (a cada 10 min uma rodada).
+if [[ -d /etc/logrotate.d ]]; then
+    sed -e "s#__LOG_DIR__#${BACKUP_LOG_DIR}#" -e "s#__OS_USER__#${BACKUP_OS_USER}#g" \
+        "${SCRIPT_DIR}/postgres-backup-logrotate.conf" > "/etc/logrotate.d/${PROJECT_NAME}-postgres-backup"
+    chmod 644 "/etc/logrotate.d/${PROJECT_NAME}-postgres-backup"
+fi
 
 cron_env="BACKUP_CONFIG_FILE=${CONFIG_FILE}"
-full_line="${BACKUP_FULL_CRON_SCHEDULE} ${cron_env} ${LIB_DIR}/postgres-backup-full.sh >> ${BACKUP_LOG_DIR}/postgres-backup-cron.log 2>&1"
-hot_line="${BACKUP_HOT_CRON_SCHEDULE} ${cron_env} ${LIB_DIR}/postgres-backup-hot.sh >> ${BACKUP_LOG_DIR}/postgres-backup-cron.log 2>&1"
+# Os tiers escrevem o próprio log (postgres-backup-{hot,full}.log); o cron só guarda o stderr
+# inesperado (erro de shell), e o stdout vai fora para não virar e-mail a cada 10 min.
+full_line="${BACKUP_FULL_CRON_SCHEDULE} ${cron_env} ${LIB_DIR}/postgres-backup-full.sh > /dev/null 2>> ${BACKUP_LOG_DIR}/postgres-backup-cron.log"
+hot_line="${BACKUP_HOT_CRON_SCHEDULE} ${cron_env} ${LIB_DIR}/postgres-backup-hot.sh > /dev/null 2>> ${BACKUP_LOG_DIR}/postgres-backup-cron.log"
 
 existing_cron="$(crontab -u "${BACKUP_OS_USER}" -l 2>/dev/null || true)"
 filtered_cron="$(printf '%s\n' "${existing_cron}" | awk '!/postgres-backup-(hot|full)\.sh/')"
@@ -145,12 +162,16 @@ filtered_cron="$(printf '%s\n' "${existing_cron}" | awk '!/postgres-backup-(hot|
 
 log_success "Backup por tenant instalado (cron do usuário '${BACKUP_OS_USER}')"
 log_info "Bancos: descobertos pelos donos ${BACKUP_DB_OWNERS}"
-log_info "Tier completo: ${BACKUP_FULL_CRON_SCHEDULE} (retém ${BACKUP_FULL_RETENTION_COUNT} rodadas)"
+log_info "Tier completo: ${BACKUP_FULL_CRON_SCHEDULE} (guarda ${BACKUP_FULL_RETENTION_DAYS} dias)"
 if [[ -n "${BACKUP_HOT_TABLES}" ]]; then
-    log_info "Tier rápido:   ${BACKUP_HOT_CRON_SCHEDULE} (retém ${BACKUP_HOT_RETENTION_COUNT} rodadas) — tabelas: ${BACKUP_HOT_TABLES}"
+    log_info "Tier rápido:   ${BACKUP_HOT_CRON_SCHEDULE} (guarda ${BACKUP_HOT_RETENTION_HOURS} h) — tabelas: ${BACKUP_HOT_TABLES}"
 else
     log_warn "Tier rápido desativado (BACKUP_HOT_TABLES vazio) — só o tier completo foi agendado."
 fi
 log_info "Logs: ${BACKUP_LOG_DIR}/postgres-backup-{hot,full}.log"
 log_info "Teste manual em 1 banco antes de confiar no cron:"
 log_info "  sudo -u ${BACKUP_OS_USER} env BACKUP_CONFIG_FILE=${CONFIG_FILE} ${LIB_DIR}/postgres-backup-full.sh <um-banco>"
+log_info "Simular a limpeza sem apagar nada:"
+log_info "  sudo -u ${BACKUP_OS_USER} env BACKUP_CONFIG_FILE=${CONFIG_FILE} BACKUP_DRY_RUN=1 ${LIB_DIR}/postgres-backup-full.sh"
+log_info "Foto completa antes de um deploy arriscado (e a volta: postgres-restore-snapshot.sh <pasta>):"
+log_info "  sudo -u ${BACKUP_OS_USER} env BACKUP_CONFIG_FILE=${CONFIG_FILE} ${LIB_DIR}/postgres-snapshot.sh antes-do-deploy"

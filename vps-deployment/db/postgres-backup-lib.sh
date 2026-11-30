@@ -5,36 +5,48 @@
 # UM BANCO POSTGRES POR TENANT. O fluxo padrão (conexão única) continua sendo
 # automation/backup-db.sh + install-backup-cron.sh.
 #
-# Sourced por postgres-backup-hot.sh e postgres-backup-full.sh — não roda sozinho.
+# Sourced por postgres-backup-hot.sh, postgres-backup-full.sh e postgres-snapshot.sh —
+# não roda sozinho.
 #
 # Contrato do chamador (definir ANTES de chamar run_backup_tier):
-#   TIER_NAME                        rótulo do tier (hot | full) — usado em paths e logs
-#   TIER_RETENTION                   nº de rodadas mantidas (local E no S3)
-#   select_tables_for_db <database>  função que imprime, uma por linha, as tabelas
-#                                    daquele banco que entram na rodada
+#   TIER_NAME                    rótulo do tier (hot | full) — usado em paths e logs
+#   TIER_RETENTION_MINUTES       idade máxima de um backup (local E no S3)
+#   dump_args_for_db <database>  função que imprime, um por linha, os argumentos extras do
+#                                pg_dump daquele banco; nada impresso = banco pulado
+#
+# Formato: UM arquivo por banco por rodada, `<YYYY-mm-dd-HH-MM-SS UTC>.dump` (pg_dump -Fc).
+# Um pg_dump só por banco é muito mais rápido que um por tabela, e o -Fc continua deixando
+# restaurar uma tabela só: `pg_restore -d <banco> -t <tabela> <arquivo>.dump`.
 
 set -uo pipefail
 
 # Tabelas efêmeras do framework Laravel — sem valor de restore (cache/sessão/fila
-# expiram sozinhas; migrations é controle de schema, não dado). Default do scaffold,
-# sobrescrevível via BACKUP_EXCLUDED_TABLES no arquivo de config.
-BACKUP_DEFAULT_EXCLUDED_TABLES="cache,cache_locks,sessions,jobs,job_batches,failed_jobs,migrations,password_reset_tokens"
+# expiram sozinhas). Default do scaffold, sobrescrevível via BACKUP_EXCLUDED_TABLES.
+# No tier completo elas entram só com a ESTRUTURA (--exclude-table-data): o restore
+# devolve um banco que o app abre, sem recriar tabela à mão. `migrations` NÃO está aqui:
+# sem os dados dela, o app restaurado tentaria rodar todas as migrations de novo.
+BACKUP_DEFAULT_EXCLUDED_TABLES="cache,cache_locks,sessions,jobs,job_batches,failed_jobs,password_reset_tokens"
 
 # Converte lista separada por vírgula e/ou espaço em palavras (para `read -ra`).
 backup_split_list() {
     printf '%s' "${1:-}" | tr ',' ' '
 }
 
+# Só no arquivo de log: rodando pelo cron, qualquer saída vira e-mail/ruído. No terminal
+# (teste manual) também mostra na tela.
 backup_log() {
-    echo "$(date +%Y/%m/%d\ %X) - $*" | tee -a "${LOG_FILE}"
+    local line
+    line="$(date -u +%Y/%m/%d\ %X) - $*"
+    printf '%s\n' "${line}" >> "${LOG_FILE}"
+    [[ -t 1 ]] && printf '%s\n' "${line}"
+    return 0
 }
 
 backup_die() {
     if [[ -n "${LOG_FILE:-}" ]]; then
         backup_log "$*"
-    else
-        echo "$*" >&2
     fi
+    echo "$*" >&2
     exit 1
 }
 
@@ -53,6 +65,7 @@ backup_load_config() {
     BACKUP_S3_PREFIX="${BACKUP_S3_PREFIX:-db-backups}"
     BACKUP_EXCLUDED_TABLES="${BACKUP_EXCLUDED_TABLES:-${BACKUP_DEFAULT_EXCLUDED_TABLES}}"
     BACKUP_HOT_TABLES="${BACKUP_HOT_TABLES:-}"
+    BACKUP_DRY_RUN="${BACKUP_DRY_RUN:-0}"
 
     DEST_DIR="${BACKUP_ROOT_DIR}/postgres-${TIER_NAME}"
     LOG_FILE="${BACKUP_LOG_DIR}/postgres-backup-${TIER_NAME}.log"
@@ -72,13 +85,13 @@ backup_load_config() {
 
 backup_require_commands() {
     PG_DUMP="$(command -v pg_dump || true)"
+    PG_RESTORE="$(command -v pg_restore || true)"
     PSQL="$(command -v psql || true)"
     AWS="$(command -v aws || true)"
-    TAR="$(command -v tar || true)"
     FLOCK="$(command -v flock || true)"
 
     local name
-    for name in PG_DUMP PSQL AWS TAR FLOCK; do
+    for name in PG_DUMP PG_RESTORE PSQL AWS FLOCK; do
         [[ -z "${!name}" ]] && backup_die "COMANDO OBRIGATÓRIO AUSENTE (${name}) — ABORTANDO"
     done
 }
@@ -108,6 +121,10 @@ backup_load_s3_credentials() {
     export AWS_DEFAULT_REGION="${BACKUP_S3_REGION}"
 }
 
+backup_s3() {
+    "${AWS}" --endpoint-url "${BACKUP_S3_ENDPOINT}" s3 "$@"
+}
+
 # flock em vez de contar processos: sobrevive a script morto sem limpar pidfile.
 backup_acquire_lock() {
     exec 9>"${LOCK_FILE}" || backup_die "IMPOSSÍVEL ABRIR O LOCK ${LOCK_FILE} — ABORTANDO"
@@ -119,7 +136,9 @@ backup_acquire_lock() {
 
 # Descobre os bancos pelo DONO, não por lista fixa de tenants: cobre o landlord + cada
 # tenant novo sem editar nada, e exclui bancos de outros donos (bancos de teste avulsos,
-# `postgres`, templates) sem precisar de lista de exclusão.
+# `postgres`, templates) sem precisar de lista de exclusão. Fica de fora também banco com
+# conexão bloqueada (no meio de um restore) e a cópia guardada por uma volta de foto
+# (`<banco>_antes_volta_<data>`, ver postgres-restore-snapshot.sh).
 # $1 opcional: restringe a rodada a um único banco (teste ou reprocessamento pontual).
 backup_discover_databases() {
     local only_db="${1:-}"
@@ -132,7 +151,9 @@ backup_discover_databases() {
     local all=()
     mapfile -t all < <("${PSQL}" -d postgres -tAc \
         "SELECT d.datname FROM pg_database d JOIN pg_roles r ON d.datdba = r.oid \
-         WHERE r.rolname IN (${owners_sql}) AND NOT d.datistemplate ORDER BY d.datname;" \
+         WHERE r.rolname IN (${owners_sql}) AND NOT d.datistemplate AND d.datallowconn \
+           AND d.datname NOT LIKE '%\_antes\_volta\_%' \
+         ORDER BY d.datname;" \
         2>> "${LOG_FILE}")
 
     DATABASES=()
@@ -161,107 +182,147 @@ backup_existing_tables() {
         2>> "${LOG_FILE}"
 }
 
-backup_upload_and_rotate() {
-    local database="$1" bundle="$2" datetime="$3"
-    local remote_dir="s3://${BACKUP_S3_BUCKET}/${TIER_S3_PREFIX}/${database}"
-    local rc=0
-
-    if "${AWS}" --endpoint-url "${BACKUP_S3_ENDPOINT}" s3 cp "${bundle}" "${remote_dir}/${datetime}.tar.gz" \
-        --only-show-errors 2>> "${LOG_FILE}"; then
-        backup_log "[${database}] Enviado: ${remote_dir}/${datetime}.tar.gz"
-    else
-        backup_log "[${database}] FALHA no upload para o S3"
-        rc=1
-    fi
-
-    # Retenção local — mantém as TIER_RETENTION rodadas mais recentes.
-    ls -1t "${DEST_DIR}/${database}"/*.tar.gz 2>/dev/null \
-        | tail -n +$((TIER_RETENTION + 1)) | xargs -r rm -f
-
-    # Retenção remota — idem, no bucket.
-    local old_key
-    while read -r old_key; do
-        [[ -z "${old_key}" ]] && continue
-        "${AWS}" --endpoint-url "${BACKUP_S3_ENDPOINT}" s3 rm "${remote_dir}/${old_key}" \
-            --only-show-errors 2>> "${LOG_FILE}"
-    done < <("${AWS}" --endpoint-url "${BACKUP_S3_ENDPOINT}" s3 ls "${remote_dir}/" 2>> "${LOG_FILE}" \
-        | awk '{print $4}' | sort -r | tail -n +$((TIER_RETENTION + 1)))
-
-    return "${rc}"
-}
-
-# Um .tar.gz por banco por rodada, com um .tar (pg_dump -F c) por tabela dentro:
-# restaura o banco inteiro ou uma tabela só, e mantém baixo o nº de objetos no bucket.
+# Um pg_dump por banco, conferido com pg_restore --list antes de subir: arquivo que o
+# pg_restore não lê não é backup.
 backup_database() {
     local database="$1" datetime="$2"
-    local tables=() table
-    mapfile -t tables < <(select_tables_for_db "${database}")
+    local args=()
+    mapfile -t args < <(dump_args_for_db "${database}")
 
-    if (( ${#tables[@]} == 0 )); then
-        backup_log "[${database}] Nenhuma tabela elegível para o tier '${TIER_NAME}', pulando"
+    if (( ${#args[@]} == 0 )); then
         return 0
     fi
 
-    local run_dir="${DEST_DIR}/${database}/tmp-${datetime}"
-    mkdir -p "${run_dir}" || { backup_log "[${database}] FALHA ao criar ${run_dir}"; return 1; }
+    if [[ "${BACKUP_DRY_RUN}" == "1" ]]; then
+        backup_log "[${database}] (dry-run) pg_dump -Fc ${args[*]}"
+        return 0
+    fi
 
-    local rc=0
-    for table in "${tables[@]}"; do
-        if "${PG_DUMP}" -d "${database}" -t "\"public\".\"${table}\"" -F c -b \
-            -f "${run_dir}/${table}.tar" 2>> "${LOG_FILE}"; then
-            backup_log "[${database}] ${table} [ OK ]"
-        else
-            backup_log "[${database}] ${table} [ ERRO ]"
-            rc=1
-        fi
-    done
+    local dir="${DEST_DIR}/${database}"
+    local file="${dir}/${datetime}.dump"
+    local started
+    started="$(date +%s)"
+    mkdir -p "${dir}" || { backup_log "[${database}] FALHA ao criar ${dir}"; return 1; }
 
-    local bundle="${DEST_DIR}/${database}/${datetime}.tar.gz"
-    "${TAR}" -C "${run_dir}" -czf "${bundle}" . 2>> "${LOG_FILE}"
-    rm -rf "${run_dir}"
-
-    if [[ ! -f "${bundle}" ]]; then
-        backup_log "[${database}] FALHA ao empacotar o backup, pulando upload"
+    if ! "${PG_DUMP}" -d "${database}" -Fc -Z 6 "${args[@]}" -f "${file}" 2>> "${LOG_FILE}"; then
+        backup_log "[${database}] FALHA no pg_dump"
+        rm -f "${file}"
         return 1
     fi
 
-    backup_upload_and_rotate "${database}" "${bundle}" "${datetime}" || rc=1
-
-    if (( rc == 0 )); then
-        backup_log "[${database}] Concluído OK (${#tables[@]} tabelas)"
-    else
-        backup_log "[${database}] Concluído COM ERROS"
+    if ! "${PG_RESTORE}" --list "${file}" > /dev/null 2>> "${LOG_FILE}"; then
+        backup_log "[${database}] ARQUIVO ILEGÍVEL pelo pg_restore — não sobe"
+        rm -f "${file}"
+        return 1
     fi
-    return "${rc}"
+
+    local remote="s3://${BACKUP_S3_BUCKET}/${TIER_S3_PREFIX}/${database}/${datetime}.dump"
+    if ! backup_s3 cp "${file}" "${remote}" --only-show-errors 2>> "${LOG_FILE}"; then
+        backup_log "[${database}] FALHA no upload para o S3 (cópia local em ${file})"
+        return 1
+    fi
+
+    backup_log "[${database}] OK $(du -h "${file}" | cut -f1) em $(( $(date +%s) - started ))s"
+    return 0
+}
+
+# Retenção POR IDADE (não por contagem): o que passou de TIER_RETENTION_MINUTES sai, local
+# e no bucket — inclusive de banco que já não existe (cliente removido, banco renomeado).
+# Com retenção por contagem por banco, o backup de um banco que sumiu ficava para sempre.
+# O backup mais novo de cada banco VIVO nunca sai, mesmo velho: se o tier parar de rodar,
+# a limpeza não apaga o último backup que sobrou.
+backup_rotate() {
+    local cutoff
+    cutoff="$(date -u -d "-${TIER_RETENTION_MINUTES} minutes" +%Y-%m-%d-%H-%M-%S)"
+
+    declare -A live=() newest=()
+    local database
+    for database in "${ALL_DATABASES[@]}"; do
+        live["${database}"]=1
+    done
+
+    # Inventário remoto: <prefixo>/<tier>/<banco>/<datetime>.<ext>
+    local keys=() key rest stem
+    mapfile -t keys < <(backup_s3 ls "s3://${BACKUP_S3_BUCKET}/${TIER_S3_PREFIX}/" --recursive 2>> "${LOG_FILE}" | awk '{print $4}')
+
+    for key in "${keys[@]}"; do
+        [[ -z "${key}" ]] && continue
+        rest="${key#"${TIER_S3_PREFIX}/"}"
+        database="${rest%%/*}"
+        stem="$(basename "${rest}")"
+        stem="${stem%%.*}"
+        if [[ -z "${newest[${database}]:-}" || "${stem}" > "${newest[${database}]}" ]]; then
+            newest["${database}"]="${stem}"
+        fi
+    done
+
+    local removed=0
+    for key in "${keys[@]}"; do
+        [[ -z "${key}" ]] && continue
+        rest="${key#"${TIER_S3_PREFIX}/"}"
+        database="${rest%%/*}"
+        stem="$(basename "${rest}")"
+        stem="${stem%%.*}"
+
+        [[ "${stem}" < "${cutoff}" ]] || continue
+        [[ -n "${live[${database}]:-}" && "${stem}" == "${newest[${database}]:-}" ]] && continue
+
+        if [[ "${BACKUP_DRY_RUN}" == "1" ]]; then
+            backup_log "(dry-run) apagaria s3://${BACKUP_S3_BUCKET}/${key}"
+        else
+            backup_s3 rm "s3://${BACKUP_S3_BUCKET}/${key}" --only-show-errors 2>> "${LOG_FILE}"
+        fi
+        removed=$((removed + 1))
+    done
+
+    # Local: mesma regra, olhando o nome do arquivo.
+    local file
+    while IFS= read -r file; do
+        database="$(basename "$(dirname "${file}")")"
+        stem="$(basename "${file}")"
+        stem="${stem%%.*}"
+        [[ "${stem}" < "${cutoff}" ]] || continue
+        [[ -n "${live[${database}]:-}" && "${stem}" == "${newest[${database}]:-}" ]] && continue
+        [[ "${BACKUP_DRY_RUN}" == "1" ]] || rm -f "${file}"
+    done < <(find "${DEST_DIR}" -mindepth 2 -maxdepth 2 -type f \( -name '*.dump' -o -name '*.tar.gz' \))
+    find "${DEST_DIR}" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null
+
+    backup_log "Limpeza: ${removed} arquivo(s) no bucket com mais de ${TIER_RETENTION_MINUTES} min"
 }
 
 run_backup_tier() {
     local only_db="${1:-}"
 
-    backup_load_config
+    # O cron do usuário postgres pode começar num diretório que ele não lê (ex.: via sudo
+    # a partir de /root) — o find e o pg_dump reclamam do cwd.
+    cd /tmp || exit 1
     backup_require_commands
     backup_load_s3_credentials
     backup_acquire_lock
 
-    echo "==================================================================" | tee -a "${LOG_FILE}"
-    backup_log "tier '${TIER_NAME}' iniciando (retenção: ${TIER_RETENTION} rodadas)"
+    backup_log "=================================================================="
+    backup_log "tier '${TIER_NAME}' iniciando (retenção: ${TIER_RETENTION_MINUTES} min)"
 
     local start
     start="$(date +%s)"
 
-    backup_discover_databases "${only_db}"
-    backup_log "Bancos encontrados: ${DATABASES[*]}"
+    backup_discover_databases
+    ALL_DATABASES=("${DATABASES[@]}")
+    [[ -n "${only_db}" ]] && backup_discover_databases "${only_db}"
 
     local datetime overall=0 database
-    datetime="$(date +%Y-%m-%d-%H-%M-%S)"
+    datetime="$(date -u +%Y-%m-%d-%H-%M-%S)"
 
     for database in "${DATABASES[@]}"; do
         backup_database "${database}" "${datetime}" || overall=1
     done
 
-    local elapsed
-    elapsed="$(TZ=UTC0 printf '%(%H:%M:%S)T' "$(( $(date +%s) - start ))")"
-    backup_log "Rodada '${TIER_NAME}' completa em ${elapsed} (bancos: ${#DATABASES[@]})"
+    # Rodada pontual (um banco só) não limpa: é teste, não a rotina.
+    if [[ -z "${only_db}" ]]; then
+        backup_rotate
+    fi
+
+    backup_log "Rodada '${TIER_NAME}' completa em $(( $(date +%s) - start ))s (bancos: ${#DATABASES[@]}, status: ${overall})"
 
     return "${overall}"
 }

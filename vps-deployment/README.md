@@ -185,13 +185,26 @@ Como funciona:
 - **Descobre os bancos pelo dono** (`BACKUP_DB_OWNERS`), não por lista de tenants — landlord +
   cada cliente novo entram sozinhos; bancos de outros donos (testes avulsos, `postgres`) ficam
   de fora sem lista de exclusão.
-- **Dois tiers**: `postgres-backup-hot.sh` (a cada 30min, só as tabelas de `BACKUP_HOT_TABLES`;
-  vazio = desativado) e `postgres-backup-full.sh` (diário, tudo menos `BACKUP_EXCLUDED_TABLES`,
-  cujo default são as tabelas efêmeras do Laravel).
-- **Um `.tar.gz` por banco por rodada**, com um `.tar` (`pg_dump -F c`) por tabela dentro:
-  restaura o banco inteiro ou uma tabela só.
+- **Dois tiers automáticos**:
+
+  | Tier | Quando | O quê | Guarda |
+  |---|---|---|---|
+  | `postgres-backup-hot.sh` | a cada 10 min | só os **dados** de `BACKUP_HOT_TABLES` (vazio = desativado) | 12 h |
+  | `postgres-backup-full.sh` | a cada 6 h | estrutura de tudo + dados, menos os dados de `BACKUP_EXCLUDED_TABLES` | 7 dias |
+
+  Mude com `BACKUP_{HOT,FULL}_CRON_SCHEDULE`, `BACKUP_HOT_RETENTION_HOURS` e
+  `BACKUP_FULL_RETENTION_DAYS`. Em `BACKUP_EXCLUDED_TABLES`, além das efêmeras do Laravel, vale
+  pôr as tabelas grandes que dá para reimportar da origem (vendas/produtos de ERP).
+- **Um `<datetime UTC>.dump` (`pg_dump -Fc`) por banco por rodada**, conferido com
+  `pg_restore --list` antes de subir: restaura o banco inteiro ou uma tabela só (`-t`). Um
+  `pg_dump` por banco (não por tabela) deixou a rodada várias vezes mais rápida.
+- **Retenção por idade**, local **e** no bucket, olhando o tier inteiro: backup de banco que
+  sumiu (cliente removido, banco renomeado) também sai. O mais novo de cada banco vivo nunca
+  sai, mesmo velho — se o tier parar, a limpeza não apaga o último backup. `BACKUP_DRY_RUN=1`
+  mostra o que seria feito e apagado sem tocar em nada.
 - Roda como usuário OS `postgres` (peer auth, sem senha no script), com `flock` contra rodadas
-  sobrepostas e retenção por contagem de rodadas — local **e** no bucket.
+  sobrepostas. Log só em arquivo (`postgres-backup-{hot,full}.log`, com logrotate) — o cron não
+  manda e-mail a cada rodada.
 - Config em `/etc/<PROJECT_NAME>/tenant-backup.env`, credenciais em
   `spaces-backup-credentials.env` (modo 600) no mesmo diretório. **Não** em `/root`: como o
   script roda como `postgres`, o modo 700 de `/root` bloquearia até a leitura do arquivo.
@@ -206,17 +219,50 @@ Valide antes de confiar no cron (ordem testada em produção):
 # 1. um banco só (o argumento opcional restringe a rodada)
 sudo -u postgres env BACKUP_CONFIG_FILE=/etc/<PROJECT_NAME>/tenant-backup.env \
   /usr/local/lib/postgres-backup/postgres-backup-full.sh tenant_acme
-# 2. integridade do pacote gerado
-tar -tzf /opt/backups/postgres-full/tenant_acme/<timestamp>.tar.gz
-# 3. rodada completa (sem argumento), conferindo tempo total e nº de objetos no bucket
-# 4. só então deixar o cron assumir
+# 2. integridade do arquivo gerado
+pg_restore --list /opt/backups/postgres-full/tenant_acme/<timestamp>.dump | head
+# 3. simular a limpeza (não apaga nada)
+sudo -u postgres env BACKUP_CONFIG_FILE=/etc/<PROJECT_NAME>/tenant-backup.env BACKUP_DRY_RUN=1 \
+  /usr/local/lib/postgres-backup/postgres-backup-full.sh
+# 4. rodada completa (sem argumento), conferindo tempo total e nº de objetos no bucket
+# 5. só então deixar o cron assumir
 ```
 
-Restore de um pacote:
+Restore de um backup automático:
 ```bash
-tar xzf <timestamp>.tar.gz -C /tmp/restore
-pg_restore --dbname tenant_acme --verbose --disable-triggers /tmp/restore/<tabela>.tar
+# banco inteiro, num banco novo (depois troque os nomes)
+createdb -O <dono> tenant_acme_volta
+pg_restore -d tenant_acme_volta <timestamp>.dump
+# uma tabela só, por cima de um banco que já tem a estrutura (tier full)
+pg_restore -d tenant_acme --data-only --disable-triggers -t orders <timestamp>.dump
 ```
+
+### Foto completa antes de deploy arriscado (e a volta)
+
+Antes de um deploy com migration destrutiva, limpeza em massa ou upgrade do Postgres, tire
+uma foto de **todos** os bancos com **todos** os dados (inclusive o que o tier completo deixa
+de fora) e os roles do servidor:
+
+```bash
+sudo -u postgres env BACKUP_CONFIG_FILE=/etc/<PROJECT_NAME>/tenant-backup.env \
+  /usr/local/lib/postgres-backup/postgres-snapshot.sh antes-do-deploy
+```
+
+Cada arquivo é conferido e ganha checksum; a pasta (`/opt/backups/snapshots/<datetime>-<rótulo>/`,
+com um `LEIA-ME.txt` do jeito de voltar) também vai para `<BACKUP_S3_PREFIX>/snapshots/` no bucket,
+onde a limpeza automática não mexe. Se falhar, sai com erro e não sobe nada — não faça o deploy.
+
+Para voltar (depois de voltar a versão do app):
+
+```bash
+sudo -u postgres env BACKUP_CONFIG_FILE=/etc/<PROJECT_NAME>/tenant-backup.env \
+  /usr/local/lib/postgres-backup/postgres-restore-snapshot.sh /opt/backups/snapshots/<pasta> [banco ...]
+```
+
+Confere o checksum, pede para digitar `VOLTAR`, e para cada banco renomeia o atual para
+`<banco>_antes_volta_<data>` (nada é apagado; os tiers automáticos ignoram esses) e recria a
+partir da foto, como superusuário e com os donos originais — com `--no-owner` o restore falha
+em extensão do `postgres` (ex.: `vector`).
 
 ## Comandos Úteis
 ```bash

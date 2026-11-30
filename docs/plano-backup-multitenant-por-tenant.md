@@ -1,5 +1,11 @@
 # Plano — Backup opcional para multitenancy banco-por-tenant
 
+> **Histórico (2026-11-30):** o formato e a retenção descritos abaixo mudaram. Hoje é um
+> `.dump` (`pg_dump -Fc`) por banco por rodada, tier rápido a cada 10 min (12 h) e completo a
+> cada 6 h (7 dias), retenção por idade, mais a foto completa antes de deploy
+> (`postgres-snapshot.sh`) e a volta dela. O estado atual está em `vps-deployment/README.md`
+> → "Backup por tenant"; este documento fica como registro do porquê.
+
 > **Para quem é este documento:** o agente de IA que vai trabalhar neste repositório
 > (`laravel-vps-scaffold`) pra adicionar uma **opção alternativa de backup**, usada quando um
 > projeto que nasceu deste scaffold evolui pra multitenancy com **um banco Postgres por tenant**
